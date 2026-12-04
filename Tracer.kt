@@ -9,82 +9,83 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * ছবি -> স্ট্রোকের তালিকা।
- * শুধু বেছে নেওয়া রঙের (কালো/সাদা) অংশ আঁকে, বাকি অংশ (ব্যাকগ্রাউন্ড) আঁকে না।
+ * ছবি -> রঙের স্তর -> স্ট্রোকের তালিকা।
+ * শুধু বেছে নেওয়া রঙের অংশ আঁকে, বাকি অংশ (ব্যাকগ্রাউন্ড) আঁকে না।
  * mode: 0 = অটো (মোটা অংশ: আউটলাইন + ভরাট, সরু অংশ: মাঝের রেখা ধরে)
  *       1 = শুধু রেখা অনুসরণ, 2 = শুধু ভরাট
  */
 object Tracer {
-    class Result(val strokes: List<FloatArray>, val w: Int, val h: Int, val gap: Int)
 
-    fun trace(
-        src: Bitmap, grid: Int, drawWhite: Boolean, thr: Int,
-        mode: Int, thick: Int, gap: Int, minArea: Int
-    ): Result {
+    // ---------- স্তর তৈরি ----------
+    fun buildLayers(
+        src: Bitmap, grid: Int, bw: Boolean, drawWhite: Boolean, thr: Int,
+        colors: Int, minArea: Int, skipBiggest: Boolean
+    ): Layers {
         val sw = src.width
         val sh = src.height
         val g = min(grid, max(sw, sh))
         val scale = g.toFloat() / max(sw, sh)
         val w = max(8, (sw * scale).toInt())
         val h = max(8, (sh * scale).toInt())
-        val gray = grayGrid(src, w, h)
-        val mask = BooleanArray(w * h) { if (drawWhite) gray[it] >= thr else gray[it] < thr }
-        cleanup(mask, w, h, minArea)
-
-        val t: BooleanArray = when (mode) {
-            0 -> opening(mask, w, h, thick)
-            1 -> BooleanArray(w * h)
-            else -> mask.copyOf()
-        }
-        val bd = boundary(t, w, h)
-        val e = BooleanArray(w * h)
-        for (i in 0 until w * h) e[i] = (mask[i] && !t[i]) || bd[i]
-        thin(e, w, h)
-
-        val out = ArrayList<FloatArray>()
-        out.addAll(chains(e, w, h))
-        out.addAll(infill(t, w, h, gap))
-        val ordered: List<FloatArray> = if (out.size <= 5000) order(out) else out
-        return Result(split(ordered, 150f), w, h, gap)
-    }
-
-    fun preview(r: Result, s: Int, transparent: Boolean): Bitmap {
-        val bm = Bitmap.createBitmap(r.w * s, r.h * s, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bm)
-        if (!transparent) c.drawColor(Color.WHITE)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.color = if (transparent) 0xFF0066FF.toInt() else Color.BLACK
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = s * (if (r.gap > 1) r.gap * 0.85f else 0.9f)
-        p.strokeCap = Paint.Cap.ROUND
-        p.strokeJoin = Paint.Join.ROUND
-        for (st in r.strokes) {
-            val path = Path()
-            path.moveTo(st[0] * s, st[1] * s)
-            var i = 2
-            while (i < st.size) {
-                path.lineTo(st[i] * s, st[i + 1] * s)
-                i += 2
+        val rgb = gridRgb(src, w, h)
+        val items = ArrayList<Layer>()
+        if (bw) {
+            val mask = BooleanArray(w * h) {
+                val p = rgb[it]
+                val gr = (((p shr 16) and 255) * 299 + ((p shr 8) and 255) * 587 + (p and 255) * 114) / 1000
+                if (drawWhite) gr >= thr else gr < thr
             }
-            if (st.size == 2) path.lineTo(st[0] * s + 1f, st[1] * s)
-            c.drawPath(path, p)
+            cleanup(mask, w, h, minArea)
+            items.add(Layer(if (drawWhite) 0xFFFFFFFF.toInt() else 0xFF000000.toInt(), mask))
+        } else {
+            val centers = kmeans(rgb, colors)
+            val k = centers.size
+            val label = IntArray(w * h)
+            val area = IntArray(k)
+            for (i in 0 until w * h) {
+                val p = rgb[i]
+                val r = (p shr 16) and 255
+                val gg = (p shr 8) and 255
+                val b = p and 255
+                var best = 0
+                var bd = Int.MAX_VALUE
+                for (j in 0 until k) {
+                    val c = centers[j]
+                    val dr = r - ((c shr 16) and 255)
+                    val dg = gg - ((c shr 8) and 255)
+                    val db = b - (c and 255)
+                    val d = dr * dr + dg * dg + db * db
+                    if (d < bd) {
+                        bd = d
+                        best = j
+                    }
+                }
+                label[i] = best
+                area[best]++
+            }
+            val order = (0 until k).sortedByDescending { area[it] }
+            for (c in order) {
+                if (area[c] == 0) continue
+                val mask = BooleanArray(w * h) { label[it] == c }
+                cleanup(mask, w, h, minArea)
+                var cnt = 0
+                for (v in mask) if (v) cnt++
+                if (cnt > 0) items.add(Layer(0xFF000000.toInt() or centers[c], mask))
+            }
+            if (skipBiggest && items.size > 1) items.removeAt(0)
         }
-        return bm
+        return Layers(w, h, items)
     }
 
-    private fun toArray(l: ArrayList<Float>): FloatArray {
-        val a = FloatArray(l.size)
-        for (i in a.indices) a[i] = l[i]
-        return a
-    }
-
-    // ---------- ধূসর গ্রিড (এলাকার গড়) ----------
-    private fun grayGrid(src: Bitmap, w: Int, h: Int): IntArray {
+    private fun gridRgb(src: Bitmap, w: Int, h: Int): IntArray {
         val sw = src.width
         val sh = src.height
-        val sum = LongArray(w * h)
+        val sr = LongArray(w * h)
+        val sg = LongArray(w * h)
+        val sb = LongArray(w * h)
         val cnt = IntArray(w * h)
         val row = IntArray(sw)
         for (y in 0 until sh) {
@@ -93,14 +94,234 @@ object Tracer {
             for (x in 0 until sw) {
                 val p = row[x]
                 val a = Color.alpha(p)
-                var gr = (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000
-                if (a < 255) gr = (gr * a + 255 * (255 - a)) / 255
+                var r = Color.red(p)
+                var gg = Color.green(p)
+                var b = Color.blue(p)
+                if (a < 255) {
+                    r = (r * a + 255 * (255 - a)) / 255
+                    gg = (gg * a + 255 * (255 - a)) / 255
+                    b = (b * a + 255 * (255 - a)) / 255
+                }
                 val gx = min(w - 1, x * w / sw)
-                sum[gy * w + gx] += gr.toLong()
-                cnt[gy * w + gx]++
+                val i = gy * w + gx
+                sr[i] += r.toLong()
+                sg[i] += gg.toLong()
+                sb[i] += b.toLong()
+                cnt[i]++
             }
         }
-        return IntArray(w * h) { if (cnt[it] == 0) 255 else (sum[it] / cnt[it]).toInt() }
+        return IntArray(w * h) {
+            val c = cnt[it]
+            if (c == 0) 0xFFFFFF
+            else (((sr[it] / c).toInt()) shl 16) or (((sg[it] / c).toInt()) shl 8) or ((sb[it] / c).toInt())
+        }
+    }
+
+    /** প্রধান রঙগুলো খুঁজে বের করে (হিস্টোগ্রাম + k-means) */
+    private fun kmeans(rgb: IntArray, k: Int): IntArray {
+        val n = rgb.size
+        val hist = IntArray(4096)
+        for (p in rgb) {
+            hist[(((p shr 20) and 15) shl 8) or (((p shr 12) and 15) shl 4) or ((p shr 4) and 15)]++
+        }
+        val bins = (0 until 4096).sortedByDescending { hist[it] }
+        val cr = ArrayList<Int>()
+        val cg = ArrayList<Int>()
+        val cb = ArrayList<Int>()
+        for (bi in bins) {
+            if (cr.size >= k) break
+            if (hist[bi] < max(2, n / 400)) break
+            val r = ((bi shr 8) and 15) * 16 + 8
+            val g = ((bi shr 4) and 15) * 16 + 8
+            val b = (bi and 15) * 16 + 8
+            var far = true
+            for (j in cr.indices) {
+                val dr = r - cr[j]
+                val dg = g - cg[j]
+                val db = b - cb[j]
+                if (dr * dr + dg * dg + db * db < 56 * 56) {
+                    far = false
+                    break
+                }
+            }
+            if (far) {
+                cr.add(r)
+                cg.add(g)
+                cb.add(b)
+            }
+        }
+        if (cr.isEmpty()) {
+            cr.add(128)
+            cg.add(128)
+            cb.add(128)
+        }
+        val kk = cr.size
+        val xr = IntArray(kk) { cr[it] }
+        val xg = IntArray(kk) { cg[it] }
+        val xb = IntArray(kk) { cb[it] }
+        for (iter in 0 until 5) {
+            val sr = LongArray(kk)
+            val sg = LongArray(kk)
+            val sb = LongArray(kk)
+            val cn = IntArray(kk)
+            for (p in rgb) {
+                val r = (p shr 16) and 255
+                val g = (p shr 8) and 255
+                val b = p and 255
+                var best = 0
+                var bd = Int.MAX_VALUE
+                for (j in 0 until kk) {
+                    val dr = r - xr[j]
+                    val dg = g - xg[j]
+                    val db = b - xb[j]
+                    val d = dr * dr + dg * dg + db * db
+                    if (d < bd) {
+                        bd = d
+                        best = j
+                    }
+                }
+                sr[best] += r.toLong()
+                sg[best] += g.toLong()
+                sb[best] += b.toLong()
+                cn[best]++
+            }
+            for (j in 0 until kk) {
+                if (cn[j] > 0) {
+                    xr[j] = (sr[j] / cn[j]).toInt()
+                    xg[j] = (sg[j] / cn[j]).toInt()
+                    xb[j] = (sb[j] / cn[j]).toInt()
+                }
+            }
+        }
+        return IntArray(kk) { (xr[it] shl 16) or (xg[it] shl 8) or xb[it] }
+    }
+
+    // ---------- একটা স্তর থেকে স্ট্রোক (তুলির মাপ অনুযায়ী) ----------
+    /**
+     * brushGrid = তুলির মোটা, গ্রিড-পিক্সেলে (তুলির px / স্ক্রিন-স্কেল)।
+     * তুলির চেয়ে সরু অংশ = একটানা একটা দাগ, মোটা অংশ = আউটলাইন + তুলির মাপে ফাঁক রেখে ভরাট।
+     */
+    fun strokes(mask: BooleanArray, w: Int, h: Int, mode: Int, brushGrid: Float, maxLen: Float): List<FloatArray> {
+        val bg = max(1f, brushGrid)
+        val gap = max(1, (bg * 0.9f).roundToInt())
+        val r = max(1, (bg * 0.75f - 0.5f).roundToInt())
+        val er = (bg / 2f).toInt()
+        val t: BooleanArray = when (mode) {
+            0 -> opening(mask, w, h, r)
+            1 -> BooleanArray(w * h)
+            else -> mask.copyOf()
+        }
+        val te = if (er > 0) erode(t, w, h, er) else t
+        val bd = boundary(te, w, h)
+        val e = BooleanArray(w * h)
+        for (i in 0 until w * h) e[i] = (mask[i] && !t[i]) || bd[i]
+        thin(e, w, h)
+
+        val out = ArrayList<FloatArray>()
+        out.addAll(chains(e, w, h))
+        out.addAll(infill(te, w, h, gap))
+        val ordered: List<FloatArray> = if (out.size <= 5000) order(out) else out
+        val merged = mergeNear(ordered, max(1.5f, bg * 1.2f))
+        return split(merged, maxLen)
+    }
+
+    private fun erode(t: BooleanArray, w: Int, h: Int, e: Int): BooleanArray {
+        val d = distance(t, w, h)
+        val o = BooleanArray(w * h)
+        for (i in 0 until w * h) o[i] = t[i] && d[i] > e
+        return o
+    }
+
+    /** কাছাকাছি স্ট্রোক জুড়ে লম্বা করে — ছোট ছোট টুকরো কমে */
+    private fun mergeNear(src: List<FloatArray>, join: Float): List<FloatArray> {
+        val res = ArrayList<FloatArray>()
+        var cur = ArrayList<Float>()
+        for (p in src) {
+            if (cur.isEmpty()) {
+                for (v in p) cur.add(v)
+                continue
+            }
+            val ex = cur[cur.size - 2]
+            val ey = cur[cur.size - 1]
+            val d = hypot(p[0] - ex, p[1] - ey)
+            if (d <= join) {
+                for (v in p) cur.add(v)
+            } else {
+                res.add(toArray(cur))
+                cur = ArrayList<Float>()
+                for (v in p) cur.add(v)
+            }
+        }
+        if (cur.isNotEmpty()) res.add(toArray(cur))
+        return res
+    }
+
+    // ---------- প্রিভিউ ----------
+    fun preview(w: Int, h: Int, lists: List<List<FloatArray>>, colors: IntArray, s: Int, brushGrid: Float): Bitmap {
+        val bm = Bitmap.createBitmap(w * s, h * s, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bm)
+        val first = if (colors.isNotEmpty()) colors[0] else 0
+        val lum = (Color.red(first) * 299 + Color.green(first) * 587 + Color.blue(first) * 114) / 1000
+        c.drawColor(if (lum > 170) 0xFF202020.toInt() else Color.WHITE)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = s * max(1f, brushGrid * 0.9f)
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeJoin = Paint.Join.ROUND
+        for (li in lists.indices) {
+            p.color = colors[li]
+            for (st in lists[li]) {
+                val path = Path()
+                path.moveTo(st[0] * s, st[1] * s)
+                var i = 2
+                while (i < st.size) {
+                    path.lineTo(st[i] * s, st[i + 1] * s)
+                    i += 2
+                }
+                if (st.size == 2) path.lineTo(st[0] * s + 1f, st[1] * s)
+                c.drawPath(path, p)
+            }
+        }
+        return bm
+    }
+
+    /** ফ্রেমের ভেতরে হালকা নীল ছায়া — কোন অংশ আঁকা হবে তা দেখায় */
+    fun maskPreview(l: Layers): Bitmap {
+        val px = IntArray(l.w * l.h)
+        for (ly in l.items) {
+            for (i in px.indices) if (ly.mask[i]) px[i] = 0xFF0066FF.toInt()
+        }
+        val bm = Bitmap.createBitmap(l.w, l.h, Bitmap.Config.ARGB_8888)
+        bm.setPixels(px, 0, l.w, 0, 0, l.w, l.h)
+        return bm
+    }
+
+    // ---------- সময়ের হিসাব ----------
+    fun msPerPx(speed: Int, boost: Int): Double = 8.0 * Math.pow(0.05, speed / 100.0) / boost
+
+    fun minDur(boost: Int): Long = max(10, 30 / boost).toLong()
+
+    fun strokeMs(s: FloatArray, scl: Float, speed: Int, boost: Int): Double {
+        var len = 0f
+        var k = 2
+        while (k < s.size) {
+            len += hypot(s[k] - s[k - 2], s[k + 1] - s[k - 1])
+            k += 2
+        }
+        val d = max(minDur(boost).toDouble(), len * scl * msPerPx(speed, boost))
+        return min(d, 3000.0) + 10.0 + 35.0
+    }
+
+    fun totalMs(list: List<FloatArray>, scl: Float, speed: Int, boost: Int): Long {
+        var t = 0.0
+        for (s in list) t += strokeMs(s, scl, speed, boost)
+        return t.toLong()
+    }
+
+    private fun toArray(l: ArrayList<Float>): FloatArray {
+        val a = FloatArray(l.size)
+        for (i in a.indices) a[i] = l[i]
+        return a
     }
 
     // ---------- ছোট দাগ/ফুটো পরিষ্কার ----------
