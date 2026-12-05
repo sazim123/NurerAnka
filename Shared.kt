@@ -86,7 +86,7 @@ object Shared {
         return l != null && l.items.isNotEmpty()
     }
 
-    fun setLayers(l: Layers) {
+    fun applyLayers(l: Layers) {
         layers = l
         gridW = l.w
         gridH = l.h
@@ -147,7 +147,7 @@ object Shared {
             }
             inp.close()
             val l = Layers(w, h, items)
-            setLayers(l)
+            applyLayers(l)
             try {
                 overlayPreview = Tracer.maskPreview(l)
             } catch (e: Throwable) {

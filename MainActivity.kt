@@ -409,7 +409,7 @@ class MainActivity : Activity() {
             return
         }
         val nl = Layers(l.w, l.h, sel)
-        Shared.setLayers(nl)
+        Shared.applyLayers(nl)
         try {
             Shared.overlayPreview = Tracer.maskPreview(nl)
         } catch (e: Throwable) {

@@ -50,7 +50,7 @@ object Pipeline {
                 Settings.colors, Settings.minArea, Settings.skipBiggest
             )
             if (layers.items.isEmpty()) return false
-            Shared.setLayers(layers)
+            Shared.applyLayers(layers)
             Shared.overlayPreview = Tracer.maskPreview(layers)
             Shared.clearFrame(ctx)
             Shared.saveLayers(ctx)
