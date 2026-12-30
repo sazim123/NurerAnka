@@ -1,36 +1,15 @@
 name: Build APK
-on:
-  push:
-    branches: [main, master]
-  workflow_dispatch:
+on: [push, workflow_dispatch]
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Arrange files
-        run: |
-          ls -la
-          mkdir -p app/src/main/java/com/nur/inkdraw
-          mkdir -p app/src/main/res/xml
-          mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/res/mipmap-xxxhdpi
-          mv ./*.kt app/src/main/java/com/nur/inkdraw/
-          mv AndroidManifest.xml app/src/main/
-          mv accessibility_config.xml app/src/main/res/xml/
-          mv strings.xml app/src/main/res/values/
-          mv icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-          mv app-build.gradle.kts app/build.gradle.kts
+      - run: unzip -o NurerAnka_Android.zip -d project
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
+        with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.7
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+        with: { gradle-version: '8.7' }
+      - run: gradle -p project assembleDebug
       - uses: actions/upload-artifact@v4
-        with:
-          name: NurerAnka-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+        with: { name: NurerAnka-APK, path: project/app/build/outputs/apk/debug/app-debug.apk }
